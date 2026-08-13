@@ -18,8 +18,26 @@ llm = Engine(
     model_path="/path/to/save",
     load_format="sharded_state",
     quantization="deepspeedfp",
-    tensor_parallel_size=8,
+    tp_size=8,
 )
+
+Pipeline parallelism works the same way, and the shards are keyed on the pipeline
+stage as well:
+
+python save_sharded_state.py \
+    --model-path /path/to/load \
+    --tensor-parallel-size 4 \
+    --pipeline-parallel-size 2 \
+    --output /path/to/save
+
+llm = Engine(
+    model_path="/path/to/save",
+    load_format="sharded_state",
+    tp_size=4,
+    pp_size=2,
+)
+
+A checkpoint is only loadable under the same parallel layout it was saved with.
 """
 
 import dataclasses
@@ -41,7 +59,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--max-file-size",
-    type=str,
+    type=int,
     default=5 * 1024**3,
     help="max size (in bytes) of each safetensors file",
 )

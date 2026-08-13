@@ -1593,7 +1593,16 @@ class Engine(EngineScoreMixin, EngineBase):
         self.collective_rpc("save_remote_model", **kwargs)
 
     def save_sharded_model(self, **kwargs):
+        from sglang.srt.model_loader.loader import wait_for_sharded_state_writes
+
         self.collective_rpc("save_sharded_model", **kwargs)
+        if self.server_args.pp_size > 1:
+            # The rpc reply comes from pp0/tp0, which relays the request to the
+            # next stage only after its own handler returns -- so it is back here
+            # before the later stages have written anything.
+            wait_for_sharded_state_writes(
+                kwargs["path"], self.server_args.pp_size, self.server_args.tp_size
+            )
 
     # score() and async_score() are provided by EngineScoreMixin
 

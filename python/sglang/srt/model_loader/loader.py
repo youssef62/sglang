@@ -1501,15 +1501,63 @@ class DummyModelLoader(BaseModelLoader):
         return model.eval()
 
 
+SHARDED_STATE_DONE_MARKER_PREFIX = ".sharded-state-done"
+SHARDED_STATE_DONE_TIMEOUT_S = 30 * 60
+SHARDED_STATE_DONE_POLL_INTERVAL_S = 0.5
+
+
+def sharded_state_done_marker(path: str, pp_rank: int, tp_rank: int) -> str:
+    """Path of the file a rank touches once its shards are fully written."""
+    return os.path.join(
+        path, f"{SHARDED_STATE_DONE_MARKER_PREFIX}-pp{pp_rank}-tp{tp_rank}"
+    )
+
+
+def wait_for_sharded_state_writes(path: str, pp_size: int, tp_size: int) -> None:
+    """Block until every rank has finished writing its shards, then clean up.
+
+    Only the caller of the save rpc may wait. A pipeline stage receives a control
+    request only after the stage in front of it has already executed it, so a rank
+    that blocks inside the handler never relays the request onward -- and pp0/tp0,
+    the rank that would report completion, is exactly that relay. Waiting out here
+    also means a stage that died shows up as a timeout rather than as silence: the
+    rpc reply comes from pp0/tp0 alone, so later stages' failures are never sent.
+    """
+    pending = {
+        sharded_state_done_marker(path, pp_rank, tp_rank)
+        for pp_rank in range(pp_size)
+        for tp_rank in range(tp_size)
+    }
+    deadline = time.monotonic() + SHARDED_STATE_DONE_TIMEOUT_S
+    while True:
+        pending = {marker for marker in pending if not os.path.exists(marker)}
+        if not pending:
+            break
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Timed out after {SHARDED_STATE_DONE_TIMEOUT_S}s waiting for sharded "
+                f"state writes to finish; {len(pending)} rank(s) never reported done: "
+                f"{sorted(os.path.basename(marker) for marker in pending)}. "
+                f"Those ranks most likely failed -- check their logs."
+            )
+        time.sleep(SHARDED_STATE_DONE_POLL_INTERVAL_S)
+
+    for pp_rank in range(pp_size):
+        for tp_rank in range(tp_size):
+            os.unlink(sharded_state_done_marker(path, pp_rank, tp_rank))
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
-    enables a fast load path for large tensor-parallel models where each worker
-    only needs to read its own shard rather than the entire checkpoint. See
+    enables a fast load path for large tensor- and pipeline-parallel models where
+    each worker only needs to read its own shard rather than the entire checkpoint.
+    A checkpoint is only loadable under the parallel layout it was saved with. See
     `examples/runtime/engine/save_sharded_state.py` for creating a sharded checkpoint.
     """
 
     DEFAULT_PATTERN = "model-rank-{rank}-part-{part}.safetensors"
+    DEFAULT_PP_PATTERN = "model-pp-{pp_rank}-rank-{rank}-part-{part}.safetensors"
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
@@ -1518,13 +1566,37 @@ class ShardedStateLoader(BaseModelLoader):
             if load_config.model_loader_extra_config is None
             else load_config.model_loader_extra_config.copy()
         )
-        self.pattern = extra_config.pop("pattern", self.DEFAULT_PATTERN)
+        # Resolved lazily: picking the default requires the parallel state, which
+        # is only initialized once the model runner is up.
+        self.pattern = extra_config.pop("pattern", None)
         if extra_config:
             raise ValueError(
                 f"Unexpected extra config keys for load format "
                 f"{load_config.load_format}: "
                 f"{load_config.model_loader_extra_config.keys()}"
             )
+
+    @staticmethod
+    def _resolve_pattern(pattern: Optional[str]) -> str:
+        """Pick the filename pattern for the current parallel layout.
+
+        ``{rank}`` is the tp rank, which restarts at 0 on every pipeline stage, so
+        it alone does not identify a shard under pp. Filenames stay tp-only when
+        ``pp_size == 1`` so checkpoints saved before pp support keep loading.
+        """
+        pp_size = get_parallel().pp_size
+        if pattern is None:
+            return (
+                ShardedStateLoader.DEFAULT_PATTERN
+                if pp_size == 1
+                else ShardedStateLoader.DEFAULT_PP_PATTERN
+            )
+        if pp_size > 1 and "{pp_rank}" not in pattern:
+            raise ValueError(
+                f"Sharded state pattern {pattern!r} must contain '{{pp_rank}}' when "
+                f"pp_size > 1, otherwise pipeline stages overwrite each other's shards."
+            )
+        return pattern
 
     @staticmethod
     def _filter_subtensors(tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -1608,10 +1680,12 @@ class ShardedStateLoader(BaseModelLoader):
                     quant_method = getattr(module, "quant_method", None)
                     if quant_method is not None:
                         quant_method.process_weights_after_loading(module)
-            rank = get_parallel().tp_rank
+            parallel = get_parallel()
             pattern = os.path.join(
                 local_model_path,
-                self.pattern.format(rank=rank, part="*"),
+                self._resolve_pattern(self.pattern).format(
+                    rank=parallel.tp_rank, pp_rank=parallel.pp_rank, part="*"
+                ),
             )
             filepaths = glob.glob(pattern)
             if not filepaths:
@@ -1659,9 +1733,9 @@ class ShardedStateLoader(BaseModelLoader):
     ) -> None:
         from safetensors.torch import save_file
 
-        if pattern is None:
-            pattern = ShardedStateLoader.DEFAULT_PATTERN
-        rank = get_parallel().tp_rank
+        pattern = ShardedStateLoader._resolve_pattern(pattern)
+        parallel = get_parallel()
+        rank, pp_rank = parallel.tp_rank, parallel.pp_rank
         part_idx = 0
         total_size = 0
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
@@ -1669,7 +1743,7 @@ class ShardedStateLoader(BaseModelLoader):
         for key, tensor in state_dict.items():
             param_size = tensor.nelement() * tensor.element_size()
             if max_size is not None and total_size + param_size > max_size:
-                filename = pattern.format(rank=rank, part=part_idx)
+                filename = pattern.format(rank=rank, pp_rank=pp_rank, part=part_idx)
                 save_file(
                     state_dict_part,
                     os.path.join(path, filename),
@@ -1680,7 +1754,7 @@ class ShardedStateLoader(BaseModelLoader):
             state_dict_part[key] = tensor
             total_size += param_size
         if len(state_dict_part) > 0:
-            filename = pattern.format(rank=rank, part=part_idx)
+            filename = pattern.format(rank=rank, pp_rank=pp_rank, part=part_idx)
             save_file(
                 state_dict_part,
                 os.path.join(path, filename),
