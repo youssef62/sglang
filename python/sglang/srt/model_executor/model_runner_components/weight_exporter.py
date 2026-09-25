@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import init_custom_process_group
 from sglang.srt.utils.network import NetworkAddress
 
@@ -132,12 +133,24 @@ class WeightExporter:
         pattern: Optional[str] = None,
         max_size: Optional[int] = None,
     ):
-        from sglang.srt.model_loader.loader import ShardedStateLoader
+        from sglang.srt.model_loader.loader import (
+            ShardedStateLoader,
+            sharded_state_done_marker,
+        )
 
         logger.info(
             f"Save sharded model to {path} with pattern {pattern} and max_size {max_size}"
         )
         ShardedStateLoader.save_model(self.get_model(), path, pattern, max_size)
+
+        parallel = get_parallel()
+        if parallel.pp_size > 1:
+            # No rank may block here: pp0/tp0 is the one that still has to relay
+            # this request to the next stage. The caller waits on these markers
+            # instead -- see `wait_for_sharded_state_writes`.
+            marker = sharded_state_done_marker(path, parallel.pp_rank, self.tp_rank)
+            with open(marker, "w"):
+                pass
 
     def get_weights_by_name(
         self: WeightExporter, name: str, truncate_size: int = 100
